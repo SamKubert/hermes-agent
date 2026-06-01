@@ -799,6 +799,19 @@ class AIAgent:
         # Model response configuration
         self.max_tokens = max_tokens  # None = use model default
         self.reasoning_config = reasoning_config  # None = use default (medium for OpenRouter)
+        # HERMES_REASONING_EFFORT env var — caller-controlled override for
+        # per-process reasoning effort (e.g., link-finder orchestrator runs
+        # main pool at "medium" and auto-repair pass at "xhigh"). Accepted
+        # levels: none / low / medium / high / xhigh. Empty/invalid is
+        # silently ignored — falls back to config / model default.
+        _reff = os.getenv("HERMES_REASONING_EFFORT", "").strip().lower()
+        if _reff in ("none", "low", "medium", "high", "xhigh", "minimal"):
+            if isinstance(self.reasoning_config, dict):
+                self.reasoning_config = dict(self.reasoning_config)
+            else:
+                self.reasoning_config = {}
+            self.reasoning_config["effort"] = _reff
+            self.reasoning_config.setdefault("enabled", True)
         self.service_tier = service_tier
         self.request_overrides = dict(request_overrides or {})
         self.prefill_messages = prefill_messages or []  # Prefilled conversation turns
@@ -6737,7 +6750,12 @@ class AIAgent:
         # Applied last so overrides win over any defaults set above.
         if self.request_overrides:
             api_kwargs.update(self.request_overrides)
-
+        
+        _temp_env = os.getenv("HERMES_TEMPERATURE")
+        if _temp_env not in (None, ""):
+                try: api_kwargs["temperature"] = float(_temp_env)
+                except (TypeError, ValueError): pass
+        
         return api_kwargs
 
     def _supports_reasoning_extra_body(self) -> bool:

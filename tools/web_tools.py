@@ -88,13 +88,14 @@ def _get_backend() -> str:
     keys manually without running setup.
     """
     configured = (_load_web_config().get("backend") or "").lower().strip()
-    if configured in ("parallel", "firecrawl", "tavily", "exa"):
+    if configured in ("parallel", "firecrawl", "tavily", "exa", "searxng"):
         return configured
 
     # Fallback for manual / legacy config — pick the highest-priority
     # available backend. Firecrawl also counts as available when the managed
     # tool gateway is configured for Nous subscribers.
     backend_candidates = (
+        ("searxng", _has_env("SEARXNG_URL")),
         ("firecrawl", _has_env("FIRECRAWL_API_KEY") or _has_env("FIRECRAWL_API_URL") or _is_tool_gateway_ready()),
         ("parallel", _has_env("PARALLEL_API_KEY")),
         ("tavily", _has_env("TAVILY_API_KEY")),
@@ -109,6 +110,8 @@ def _get_backend() -> str:
 
 def _is_backend_available(backend: str) -> bool:
     """Return True when the selected backend is currently usable."""
+    if backend == "searxng":
+        return _has_env("SEARXNG_URL")
     if backend == "exa":
         return _has_env("EXA_API_KEY")
     if backend == "parallel":
@@ -184,6 +187,7 @@ def _firecrawl_backend_help_suffix() -> str:
 def _web_requires_env() -> list[str]:
     """Return tool metadata env vars for the currently enabled web backends."""
     requires = [
+        "SEARXNG_URL",
         "EXA_API_KEY",
         "PARALLEL_API_KEY",
         "TAVILY_API_KEY",
@@ -1031,12 +1035,65 @@ async def _parallel_extract(urls: List[str]) -> List[Dict[str, Any]]:
     return results
 
 
+def _searxng_search(query: str, limit: int = 5) -> dict:
+    """Search using a self-hosted SearXNG instance and return results as a dict.
+
+    Uses the SearXNG JSON API endpoint. Requires SEARXNG_URL env var
+    (e.g. 'http://localhost:8888').
+    """
+    from tools.interrupt import is_interrupted
+    if is_interrupted():
+        return {"error": "Interrupted", "success": False}
+
+    base_url = os.getenv("SEARXNG_URL", "http://localhost:8888").strip().rstrip("/")
+    logger.info("SearXNG search: '%s' (limit=%d, url=%s)", query, limit, base_url)
+
+    try:
+        import urllib.parse
+        import urllib.request
+
+        params = urllib.parse.urlencode({
+            "q": query,
+            "format": "json",
+            "pageno": 1,
+        })
+        url = f"{base_url}/search?{params}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Hermes-Agent/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        web_results = []
+        for i, item in enumerate(data.get("results", [])[:limit]):
+            web_results.append({
+                "url": item.get("url", ""),
+                "title": item.get("title", ""),
+                "description": item.get("content", ""),
+                "position": i + 1,
+            })
+
+        if not web_results:
+            # Also try the "suggestions" or "infoboxes" if no results
+            for i, infobox in enumerate(data.get("infoboxes", [])):
+                web_results.append({
+                    "url": infobox.get("urls", [{}])[0].get("url", "") if infobox.get("urls") else "",
+                    "title": infobox.get("title", ""),
+                    "description": infobox.get("content", ""),
+                    "position": i + 1,
+                })
+
+        return {"success": True, "data": {"web": web_results}}
+
+    except Exception as e:
+        logger.error("SearXNG search error: %s", e)
+        return {"success": False, "error": f"SearXNG search error: {e}"}
+
+
 def web_search_tool(query: str, limit: int = 5) -> str:
     """
     Search the web for information using available search API backend.
 
     This function provides a generic interface for web search that can work
-    with multiple backends (Parallel or Firecrawl).
+    with multiple backends (SearXNG, Parallel, Exa, Tavily, or Firecrawl).
 
     Note: This function returns search result metadata only (URLs, titles, descriptions).
     Use web_extract_tool to get full content from specific URLs.
@@ -1094,6 +1151,15 @@ def web_search_tool(query: str, limit: int = 5) -> str:
 
         if backend == "exa":
             response_data = _exa_search(query, limit)
+            debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
+            result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
+            debug_call_data["final_response_size"] = len(result_json)
+            _debug.log_call("web_search_tool", debug_call_data)
+            _debug.save()
+            return result_json
+
+        if backend == "searxng":
+            response_data = _searxng_search(query, limit)
             debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
             result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
             debug_call_data["final_response_size"] = len(result_json)

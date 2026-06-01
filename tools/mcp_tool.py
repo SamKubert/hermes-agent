@@ -165,6 +165,16 @@ _DEFAULT_CONNECT_TIMEOUT = 60    # seconds for initial connection per server
 _MAX_RECONNECT_RETRIES = 5
 _MAX_INITIAL_CONNECT_RETRIES = 3 # retries for the very first connection attempt
 _MAX_BACKOFF_SECONDS = 60
+_RECONNECT_WINDOW_SECONDS = 600    # 10 min window — reset retry count outside this
+_KEEPALIVE_INTERVAL = 30           # seconds between heartbeat pings
+_KEEPALIVE_TIMEOUT = 10            # seconds for each ping to respond
+_KEEPALIVE_FAILURE_THRESHOLD = 2   # consecutive failures before forcing reconnect
+
+# Env-var tag injected into every stdio MCP subprocess we spawn.  Lets a
+# future hermes process (W1b orphan reaper, _reap_orphaned_mcp_children)
+# identify children left behind by a previous unclean exit and reap their
+# process trees on startup.
+_HERMES_MCP_PARENT_PID_VAR = "HERMES_MCP_PARENT_PID"
 
 # Environment variables that are safe to pass to stdio subprocesses
 _SAFE_ENV_KEYS = frozenset({
@@ -205,6 +215,11 @@ def _build_safe_env(user_env: Optional[dict]) -> dict:
     for key, value in os.environ.items():
         if key in _SAFE_ENV_KEYS or key.startswith("XDG_"):
             env[key] = value
+    # Tag every spawned MCP child with our PID so a future hermes startup
+    # can detect and reap them if this process dies ungracefully.  See
+    # _reap_orphaned_mcp_children().  Set BEFORE user_env so an explicit
+    # user override (rare, but allowed) takes precedence.
+    env[_HERMES_MCP_PARENT_PID_VAR] = str(os.getpid())
     if user_env:
         env.update(user_env)
     return env
@@ -785,6 +800,7 @@ class MCPServerTask:
         "name", "session", "tool_timeout",
         "_task", "_ready", "_shutdown_event", "_tools", "_error", "_config",
         "_sampling", "_registered_tool_names", "_auth_type", "_refresh_lock",
+        "_keepalive_task", "_spawned_pids", "_reconnect_event",
     )
 
     def __init__(self, name: str):
@@ -801,10 +817,120 @@ class MCPServerTask:
         self._registered_tool_names: list[str] = []
         self._auth_type: str = ""
         self._refresh_lock = asyncio.Lock()
+        self._keepalive_task: Optional[asyncio.Task] = None
+        self._spawned_pids: set = set()
+        # Set by _keepalive_heartbeat after N consecutive ping failures.
+        # Causes _wait_for_shutdown_or_reconnect to raise, which propagates
+        # up to run() and triggers the normal reconnect path (with WARN log).
+        self._reconnect_event = asyncio.Event()
 
     def _is_http(self) -> bool:
         """Check if this server uses HTTP transport."""
         return "url" in self._config
+
+    async def _keepalive_heartbeat(self):
+        """Background coroutine: periodically ping the MCP server.
+
+        Sends ``ping`` requests every ``_KEEPALIVE_INTERVAL`` seconds.  Tracks
+        consecutive failures; after ``_KEEPALIVE_FAILURE_THRESHOLD`` of them,
+        sets ``_reconnect_event`` so the connection loop reconnects (W2).
+
+        WHY this matters: the SDK's stdio_client/streamablehttp_client doesn't
+        always surface a SIGKILL'd or otherwise-unresponsive transport as an
+        exception — sometimes the read loop hangs.  Without an active prober,
+        the bad state persists until the next tool call times out (which can
+        be 60–120 s).  The keepalive turns silent-dead into loud-dead.
+
+        A single ping failure is normal during transient blips; we only act
+        on sustained failure (default: 2 in a row).  Consecutive-failure
+        counter resets on a successful ping.
+
+        Dies silently when the shutdown event is set.
+        """
+        consecutive_failures = 0
+        try:
+            while not self._shutdown_event.is_set():
+                await asyncio.sleep(_KEEPALIVE_INTERVAL)
+                if self._shutdown_event.is_set():
+                    break
+                if self.session is None:
+                    # Mid-reconnect — wait for the next session before scoring.
+                    continue
+                ping_failed = False
+                try:
+                    await asyncio.wait_for(
+                        self.session.send_ping(),
+                        timeout=_KEEPALIVE_TIMEOUT,
+                    )
+                    logger.debug(
+                        "MCP server '%s': keepalive ping OK", self.name,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "MCP server '%s': keepalive ping timed out "
+                        "after %ds (consecutive failures: %d/%d)",
+                        self.name, _KEEPALIVE_TIMEOUT,
+                        consecutive_failures + 1,
+                        _KEEPALIVE_FAILURE_THRESHOLD,
+                    )
+                    ping_failed = True
+                except Exception as exc:
+                    logger.warning(
+                        "MCP server '%s': keepalive ping failed: %r "
+                        "(consecutive failures: %d/%d)",
+                        self.name, exc,
+                        consecutive_failures + 1,
+                        _KEEPALIVE_FAILURE_THRESHOLD,
+                    )
+                    ping_failed = True
+
+                if ping_failed:
+                    consecutive_failures += 1
+                    if consecutive_failures >= _KEEPALIVE_FAILURE_THRESHOLD:
+                        logger.warning(
+                            "MCP server '%s': keepalive failed %d times — "
+                            "forcing reconnect",
+                            self.name, consecutive_failures,
+                        )
+                        self._reconnect_event.set()
+                        # Exit — a new keepalive task is started after reconnect.
+                        return
+                else:
+                    consecutive_failures = 0
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.debug(
+                "MCP server '%s': keepalive heartbeat exiting", self.name,
+            )
+
+    async def _wait_for_shutdown_or_reconnect(self):
+        """Wait until shutdown is requested OR keepalive demands a reconnect.
+
+        Replaces the bare ``await self._shutdown_event.wait()`` inside
+        ``_run_stdio`` / ``_run_http``.  Returns normally on shutdown; raises
+        ``ConnectionError`` if the keepalive force-reconnect path fires —
+        the exception propagates to ``run()`` and triggers the standard
+        reconnect-with-backoff path (with its WARN log), which is what makes
+        a SIGKILL'd or frozen transport actually reconnect (W2) instead of
+        being recovered-by-luck on the next tool call.
+        """
+        shutdown_task = asyncio.ensure_future(self._shutdown_event.wait())
+        reconnect_task = asyncio.ensure_future(self._reconnect_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {shutdown_task, reconnect_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for t in (shutdown_task, reconnect_task):
+                if not t.done():
+                    t.cancel()
+        if reconnect_task in done and not self._shutdown_event.is_set():
+            # Don't clear here; run() does it at the top of each iteration.
+            raise ConnectionError(
+                "keepalive force-reconnect: transport unresponsive"
+            )
 
     # ----- Dynamic tool discovery (notifications/tools/list_changed) -----
 
@@ -924,6 +1050,7 @@ class MCPServerTask:
         async with stdio_client(server_params) as (read_stream, write_stream):
             # Capture the newly spawned subprocess PID for force-kill cleanup.
             new_pids = _snapshot_child_pids() - pids_before
+            self._spawned_pids = new_pids  # per-server tracking for tree cleanup
             if new_pids:
                 with _lock:
                     _stdio_pids.update(new_pids)
@@ -932,11 +1059,23 @@ class MCPServerTask:
                 self.session = session
                 await self._discover_tools()
                 self._ready.set()
-                await self._shutdown_event.wait()
-        # Context exited cleanly — subprocess was terminated by the SDK.
-        if new_pids:
+                # Start keepalive heartbeat
+                if self._keepalive_task is None or self._keepalive_task.done():
+                    self._keepalive_task = asyncio.ensure_future(
+                        self._keepalive_heartbeat()
+                    )
+                try:
+                    await self._wait_for_shutdown_or_reconnect()
+                finally:
+                    if self._keepalive_task and not self._keepalive_task.done():
+                        self._keepalive_task.cancel()
+        # Context exited — clean up any browser processes spawned as children
+        # of this MCP server (camoufox, chromium, etc.).
+        _cleanup_server_process_tree(self)
+        if self._spawned_pids:
             with _lock:
-                _stdio_pids.difference_update(new_pids)
+                _stdio_pids.difference_update(self._spawned_pids)
+            self._spawned_pids.clear()
 
     async def _run_http(self, config: dict):
         """Run the server using HTTP/StreamableHTTP transport."""
@@ -963,7 +1102,7 @@ class MCPServerTask:
                     self.name, url, config.get("oauth")
                 )
             except Exception as exc:
-                logger.warning("MCP OAuth setup failed for '%s': %s", self.name, exc)
+                logger.warning("MCP OAuth setup failed for '%s': %r", self.name, exc)
                 raise
 
         sampling_kwargs = self._sampling.session_kwargs() if self._sampling else {}
@@ -995,7 +1134,16 @@ class MCPServerTask:
                         self.session = session
                         await self._discover_tools()
                         self._ready.set()
-                        await self._shutdown_event.wait()
+                        # Start keepalive heartbeat
+                        if self._keepalive_task is None or self._keepalive_task.done():
+                            self._keepalive_task = asyncio.ensure_future(
+                                self._keepalive_heartbeat()
+                            )
+                        try:
+                            await self._wait_for_shutdown_or_reconnect()
+                        finally:
+                            if self._keepalive_task and not self._keepalive_task.done():
+                                self._keepalive_task.cancel()
         else:
             # Deprecated API (mcp < 1.24.0): manages httpx client internally.
             _http_kwargs: dict = {
@@ -1012,7 +1160,16 @@ class MCPServerTask:
                     self.session = session
                     await self._discover_tools()
                     self._ready.set()
-                    await self._shutdown_event.wait()
+                    # Start keepalive heartbeat
+                    if self._keepalive_task is None or self._keepalive_task.done():
+                        self._keepalive_task = asyncio.ensure_future(
+                            self._keepalive_heartbeat()
+                        )
+                    try:
+                        await self._wait_for_shutdown_or_reconnect()
+                    finally:
+                        if self._keepalive_task and not self._keepalive_task.done():
+                            self._keepalive_task.cancel()
 
     async def _discover_tools(self):
         """Discover tools from the connected session."""
@@ -1053,14 +1210,25 @@ class MCPServerTask:
         retries = 0
         initial_retries = 0
         backoff = 1.0
+        _reconnect_window_start: Optional[float] = None
 
         while True:
+            # Clear the reconnect signal so a previous iteration's
+            # keepalive trigger doesn't immediately re-fire on the new
+            # connection.  Set by _keepalive_heartbeat after N consecutive
+            # ping failures; consumed by _wait_for_shutdown_or_reconnect.
+            self._reconnect_event.clear()
             try:
                 if self._is_http():
                     await self._run_http(config)
                 else:
                     await self._run_stdio(config)
                 # Normal exit (shutdown requested) -- break out
+                # Reset backoff on clean exit so intermittent failures later
+                # don't start from an accumulated high-water mark.
+                backoff = 1.0
+                retries = 0
+                _reconnect_window_start = None
                 break
             except Exception as exc:
                 self.session = None
@@ -1083,7 +1251,7 @@ class MCPServerTask:
 
                     logger.warning(
                         "MCP server '%s' initial connection failed "
-                        "(attempt %d/%d), retrying in %.0fs: %s",
+                        "(attempt %d/%d), retrying in %.0fs: %r",
                         self.name, initial_retries,
                         _MAX_INITIAL_CONNECT_RETRIES, backoff, exc,
                     )
@@ -1105,18 +1273,37 @@ class MCPServerTask:
                     )
                     return
 
+                # Time-windowed retry counter: if the last failure was more than
+                # _RECONNECT_WINDOW_SECONDS ago, reset the counter. This prevents
+                # permanent abandonment from intermittent failures spread across
+                # a long session.
+                now = time.monotonic()
+                if _reconnect_window_start is not None and \
+                   now - _reconnect_window_start > _RECONNECT_WINDOW_SECONDS:
+                    logger.info(
+                        "MCP server '%s': reconnection window expired, "
+                        "resetting retry count",
+                        self.name,
+                    )
+                    retries = 0
+                    _reconnect_window_start = None
+
                 retries += 1
+                if _reconnect_window_start is None:
+                    _reconnect_window_start = now
+
                 if retries > _MAX_RECONNECT_RETRIES:
                     logger.warning(
-                        "MCP server '%s' failed after %d reconnection attempts, "
-                        "giving up: %s",
-                        self.name, _MAX_RECONNECT_RETRIES, exc,
+                        "MCP server '%s' failed after %d reconnection attempts "
+                        "within %.0fs, giving up: %r",
+                        self.name, _MAX_RECONNECT_RETRIES,
+                        _RECONNECT_WINDOW_SECONDS, exc,
                     )
                     return
 
                 logger.warning(
                     "MCP server '%s' connection lost (attempt %d/%d), "
-                    "reconnecting in %.0fs: %s",
+                    "reconnecting in %.0fs: %r",
                     self.name, retries, _MAX_RECONNECT_RETRIES,
                     backoff, exc,
                 )
@@ -1128,6 +1315,16 @@ class MCPServerTask:
                     return
             finally:
                 self.session = None
+                # Safety net: ensure any leftover processes are cleaned up
+                # even if the transport's own cleanup path was skipped.
+                # Also remove PIDs from the global _stdio_pids set so they
+                # don't leak across reconnection cycles and cause redundant
+                # kills at module shutdown.
+                if self._spawned_pids:
+                    _cleanup_server_process_tree(self)
+                    with _lock:
+                        _stdio_pids.difference_update(self._spawned_pids)
+                    self._spawned_pids.clear()
 
     async def start(self, config: dict):
         """Create the background Task and wait until ready (or failed)."""
@@ -1170,9 +1367,22 @@ _servers: Dict[str, MCPServerTask] = {}
 # _CIRCUIT_BREAKER_THRESHOLD consecutive failures, the handler returns
 # a "server unreachable" message that tells the model to stop retrying,
 # preventing the 90-iteration burn loop described in #10447.
-# Reset to 0 on any successful call.
+#
+# Auto-reset: after the per-server cooldown expires with no new errors,
+# the breaker lifts and allows one probe call.  Cooldown doubles each
+# time the probe re-trips (exponential backoff, capped at 30 min) so a
+# persistently dead server doesn't burn an iteration every 120 s.
+# Success resets the timeout to the base value.
+#
+# These dicts are mutated from multiple caller threads (ThreadPoolExecutor
+# in run_agent.py) — all reads and writes MUST hold _breaker_lock.
 _server_error_counts: Dict[str, int] = {}
+_server_error_timestamps: Dict[str, float] = {}
+_server_breaker_timeouts: Dict[str, float] = {}
+_breaker_lock = threading.Lock()
 _CIRCUIT_BREAKER_THRESHOLD = 3
+_CIRCUIT_BREAKER_BASE_TIMEOUT = 120   # seconds — starting cooldown
+_CIRCUIT_BREAKER_MAX_TIMEOUT = 1800   # seconds — 30 min cap
 
 # Dedicated event loop running in a background daemon thread.
 _mcp_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -1186,6 +1396,138 @@ _lock = threading.Lock()
 # fails or times out.  PIDs are added after connection and removed on
 # normal server shutdown.
 _stdio_pids: set = set()
+
+
+def _kill_process_tree(pid: int) -> int:
+    """Best-effort kill an entire process tree (parent + all descendants).
+
+    Walks /proc on Linux to find children recursively, then kills from
+    leaves up. Returns the number of processes killed. Silent on failures
+    (processes may have already exited).
+
+    Used to clean up browser processes (camoufox, chromium) spawned by
+    Node.js MCP servers when the transport connection dies.
+    """
+    import signal as _signal
+    kill_signal = getattr(_signal, "SIGKILL", _signal.SIGTERM)
+
+    def _child_pids(parent_pid: int) -> set:
+        """Get direct children of a PID from /proc."""
+        children = set()
+        try:
+            task_dir = f"/proc/{parent_pid}/task"
+            if not os.path.isdir(task_dir):
+                return children
+            for tid in os.listdir(task_dir):
+                children_path = f"/proc/{parent_pid}/task/{tid}/children"
+                try:
+                    with open(children_path) as f:
+                        for cp in f.read().split():
+                            if cp.strip():
+                                children.add(int(cp))
+                except (FileNotFoundError, PermissionError, OSError, ValueError):
+                    pass
+        except (FileNotFoundError, PermissionError, OSError):
+            pass
+        return children
+
+    # Collect entire tree (DFS via stack)
+    all_pids = set()
+    queue = [pid]
+    while queue:
+        p = queue.pop()
+        if p in all_pids:
+            continue
+        all_pids.add(p)
+        queue.extend(_child_pids(p) - all_pids)
+
+    # Kill leaves first, then parents.
+    # Sorted reverse-PID: on Linux, children typically have higher PIDs
+    # than their parents, so descending order approximates leaf-first.
+    # Under SIGKILL this ordering is moot (the kernel handles the tree),
+    # but the sort costs nothing and helps with signal delivery ordering
+    # for non-KILL signals on non-Linux platforms.
+    killed = 0
+    for p in sorted(all_pids, reverse=True):
+        try:
+            os.kill(p, kill_signal)
+            killed += 1
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    if killed:
+        logger.info(
+            "Cleaned up %d orphaned process(es) from PID %d tree", killed, pid,
+        )
+    return killed
+
+
+def _reap_orphaned_mcp_children() -> int:
+    """Scan /proc for hermes-tagged MCP children whose parent has died and
+    kill their trees.  Returns the number of orphan trees reaped.
+
+    Every MCP stdio child we spawn inherits ``HERMES_MCP_PARENT_PID`` (set in
+    _build_safe_env) pointing at the hermes process that spawned it.  After
+    an unclean exit (SIGKILL, OOM, segfault, skipped finally block), those
+    children get reparented to PID 1 and survive forever, leaking RAM and
+    sometimes blocking ports.  Run once at MCP-loop init to clean them up
+    before we spawn replacements.
+
+    Linux-only — depends on /proc/<pid>/environ.  Silent no-op elsewhere.
+    """
+    my_pid = os.getpid()
+    tag_prefix = (_HERMES_MCP_PARENT_PID_VAR + "=").encode()
+    reaped = 0
+    try:
+        entries = os.listdir("/proc")
+    except (FileNotFoundError, PermissionError, OSError):
+        return 0
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == my_pid:
+            continue  # don't scan ourselves
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                raw = f.read()
+        except (FileNotFoundError, PermissionError, OSError):
+            continue  # exited, denied, or kernel thread
+        parent_pid: Optional[int] = None
+        for chunk in raw.split(b"\x00"):
+            if chunk.startswith(tag_prefix):
+                try:
+                    parent_pid = int(chunk[len(tag_prefix):])
+                except (ValueError, IndexError):
+                    pass
+                break
+        if parent_pid is None:
+            continue  # not one of ours
+        # Parent still alive?  Skip — the running hermes owns its tree.
+        if parent_pid == my_pid or os.path.isdir(f"/proc/{parent_pid}"):
+            continue
+        # True orphan: claimed parent is gone.  Kill the tree.
+        killed = _kill_process_tree(pid)
+        if killed:
+            reaped += 1
+            logger.info(
+                "Reaped orphaned MCP tree (pid=%d, dead parent=%d, killed=%d procs)",
+                pid, parent_pid, killed,
+            )
+    if reaped:
+        logger.info("Orphan reaper: cleaned up %d MCP tree(s) from prior session(s)", reaped)
+    return reaped
+
+
+def _cleanup_server_process_tree(server: "MCPServerTask") -> None:
+    """Kill process trees for all PIDs spawned under a given MCP server.
+
+    Called when a transport connection terminates (clean shutdown, crash,
+    or reconnection). Ensures browser subprocesses don't accumulate as
+    orphans across reconnection cycles.
+    """
+    for pid in list(server._spawned_pids):
+        _kill_process_tree(pid)
 
 
 def _snapshot_child_pids() -> set:
@@ -1235,6 +1577,14 @@ def _ensure_mcp_loop():
     with _lock:
         if _mcp_loop is not None and _mcp_loop.is_running():
             return
+        # W1b: reap MCP children left behind by a previous hermes process
+        # that exited ungracefully.  Runs once per startup (the "loop
+        # already running" early-return above prevents re-runs in the same
+        # process).  Best-effort: failures shouldn't block MCP init.
+        try:
+            _reap_orphaned_mcp_children()
+        except Exception:
+            logger.debug("orphan reaper raised", exc_info=True)
         _mcp_loop = asyncio.new_event_loop()
         _mcp_loop.set_exception_handler(_mcp_loop_exception_handler)
         _mcp_thread = threading.Thread(
@@ -1367,20 +1717,50 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
         # Circuit breaker: if this server has failed too many times
         # consecutively, short-circuit with a clear message so the model
         # stops retrying and uses alternative approaches (#10447).
-        if _server_error_counts.get(server_name, 0) >= _CIRCUIT_BREAKER_THRESHOLD:
-            return json.dumps({
-                "error": (
-                    f"MCP server '{server_name}' is unreachable after "
-                    f"{_CIRCUIT_BREAKER_THRESHOLD} consecutive failures. "
-                    f"Do NOT retry this tool — use alternative approaches "
-                    f"or ask the user to check the MCP server."
+        #
+        # Auto-reset with exponential cooldown: after the per-server
+        # timeout expires with no new errors, the breaker lifts for
+        # one probe call.  Each re-trip doubles the timeout (capped at
+        # 30 min).  All reads/writes hold _breaker_lock because these
+        # dicts are mutated from multiple ThreadPoolExecutor threads.
+        with _breaker_lock:
+            count = _server_error_counts.get(server_name, 0)
+            if count >= _CIRCUIT_BREAKER_THRESHOLD:
+                last_error = _server_error_timestamps.get(server_name, 0)
+                timeout = _server_breaker_timeouts.get(
+                    server_name, _CIRCUIT_BREAKER_BASE_TIMEOUT,
                 )
-            }, ensure_ascii=False)
+                if time.monotonic() - last_error > timeout:
+                    # Auto-reset: cooldown expired, try one probe
+                    logger.info(
+                        "MCP server '%s': circuit breaker auto-reset "
+                        "after %.0fs (timeout=%.0fs)",
+                        server_name, time.monotonic() - last_error, timeout,
+                    )
+                    _server_error_counts[server_name] = 0
+                    _server_error_timestamps.pop(server_name, None)
+                else:
+                    return json.dumps({
+                        "error": (
+                            f"MCP server '{server_name}' is unreachable "
+                            f"after {_CIRCUIT_BREAKER_THRESHOLD} consecutive "
+                            f"failures.  Do NOT retry this tool — use "
+                            f"alternative approaches or ask the user to "
+                            f"check the MCP server."
+                        )
+                    }, ensure_ascii=False)
 
         with _lock:
             server = _servers.get(server_name)
+        # TOCTOU: server.session could become None between this check and
+        # when _call() actually uses it (the MCP reconnect loop sets it to
+        # None on transport failure).  This is safe — session.call_tool on
+        # a torn-down session raises a clean exception, caught below.
         if not server or not server.session:
-            _server_error_counts[server_name] = _server_error_counts.get(server_name, 0) + 1
+            with _breaker_lock:
+                _server_error_counts[server_name] = \
+                    _server_error_counts.get(server_name, 0) + 1
+                _server_error_timestamps[server_name] = time.monotonic()
             return json.dumps({
                 "error": f"MCP server '{server_name}' is not connected"
             }, ensure_ascii=False)
@@ -1426,18 +1806,43 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             try:
                 parsed = json.loads(result)
                 if "error" in parsed:
-                    _server_error_counts[server_name] = _server_error_counts.get(server_name, 0) + 1
+                    with _breaker_lock:
+                        _server_error_counts[server_name] = \
+                            _server_error_counts.get(server_name, 0) + 1
+                        _server_error_timestamps[server_name] = time.monotonic()
+                        # Re-trip: double the cooldown for this server
+                        old_timeout = _server_breaker_timeouts.get(
+                            server_name, _CIRCUIT_BREAKER_BASE_TIMEOUT,
+                        )
+                        _server_breaker_timeouts[server_name] = min(
+                            old_timeout * 2, _CIRCUIT_BREAKER_MAX_TIMEOUT,
+                        )
                 else:
-                    _server_error_counts[server_name] = 0  # success — reset
+                    with _breaker_lock:
+                        _server_error_counts[server_name] = 0  # success
+                        _server_error_timestamps.pop(server_name, None)
+                        _server_breaker_timeouts.pop(server_name, None)
             except (json.JSONDecodeError, TypeError):
-                _server_error_counts[server_name] = 0  # non-JSON = success
+                with _breaker_lock:
+                    _server_error_counts[server_name] = 0
+                    _server_error_timestamps.pop(server_name, None)
+                    _server_breaker_timeouts.pop(server_name, None)
             return result
         except InterruptedError:
             return _interrupted_call_result()
         except Exception as exc:
-            _server_error_counts[server_name] = _server_error_counts.get(server_name, 0) + 1
+            with _breaker_lock:
+                _server_error_counts[server_name] = \
+                    _server_error_counts.get(server_name, 0) + 1
+                _server_error_timestamps[server_name] = time.monotonic()
+                old_timeout = _server_breaker_timeouts.get(
+                    server_name, _CIRCUIT_BREAKER_BASE_TIMEOUT,
+                )
+                _server_breaker_timeouts[server_name] = min(
+                    old_timeout * 2, _CIRCUIT_BREAKER_MAX_TIMEOUT,
+                )
             logger.error(
-                "MCP tool %s/%s call failed: %s",
+                "MCP tool %s/%s call failed: %r",
                 server_name, tool_name, exc,
             )
             return json.dumps({
@@ -2268,21 +2673,18 @@ def _kill_orphaned_mcp_children() -> None:
     have been terminated by the SDK's context-manager cleanup.  If the loop
     was stuck or the shutdown timed out, orphaned children may remain.
 
+    Kills the full process tree under each tracked PID so that browser
+    subprocesses (camoufox, chromium) spawned by Node.js MCP servers are
+    also cleaned up, not just the top-level wrapper process.
+
     Only kills PIDs tracked in ``_stdio_pids`` — never arbitrary children.
     """
-    import signal as _signal
-    kill_signal = getattr(_signal, "SIGKILL", _signal.SIGTERM)
-
     with _lock:
         pids = list(_stdio_pids)
         _stdio_pids.clear()
 
     for pid in pids:
-        try:
-            os.kill(pid, kill_signal)
-            logger.debug("Force-killed orphaned MCP stdio process %d", pid)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass  # Already exited or inaccessible
+        _kill_process_tree(pid)
 
 
 def _stop_mcp_loop():

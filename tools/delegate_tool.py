@@ -290,6 +290,26 @@ def _build_child_agent(
     else:
         child_toolsets = _strip_blocked_tools(DEFAULT_TOOLSETS)
 
+    # Inherit MCP toolsets from parent.  Parent's enabled_toolsets may use
+    # either the canonical 'mcp-<server>' name OR the bare server alias
+    # (e.g. 'firecrawl'), depending on how the platform's tool config was
+    # resolved by _get_platform_tools().  Catch both shapes via the registry
+    # alias map so MCP tools are forced into the child regardless of which
+    # name shape the LLM passed (or omitted) in its delegate_task call.
+    try:
+        from tools.registry import registry
+        _mcp_aliases = registry.get_registered_toolset_aliases()
+        _existing = set(child_toolsets)
+        _inherited_mcp = [
+            ts for ts in parent_toolsets
+            if (ts.startswith("mcp-") or _mcp_aliases.get(ts, "").startswith("mcp-"))
+            and ts not in _existing
+        ]
+        if _inherited_mcp:
+            child_toolsets = list(child_toolsets) + _inherited_mcp
+    except Exception as _exc:
+        logger.debug("MCP toolset inheritance skipped: %s", _exc)
+
     workspace_hint = _resolve_workspace_hint(parent_agent)
     child_prompt = _build_child_system_prompt(goal, context, workspace_path=workspace_hint)
     # Extract parent's API key so subagents inherit auth (e.g. Nous Portal).
